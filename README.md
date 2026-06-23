@@ -2,7 +2,7 @@
 
 基于 [google-deepmind/alphafold3](https://github.com/google-deepmind/alphafold3)
 的增强分支，集成了 [KosinskiLab/af3x](https://github.com/KosinskiLab/af3x)
-共价交联功能、OpenFold3 权重兼容层和 ColabFold MSA 服务器。
+共价交联功能、OpenFold3 权重兼容层和 ColabFold MSA 服务器 (https://github.com/sokrypton/alphafold3)。
 
 ## 新增功能
 
