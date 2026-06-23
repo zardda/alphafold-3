@@ -266,6 +266,10 @@ class Model(hk.Module):
     if key is None:
       key = hk.next_rng_key()
 
+    if self.global_config.of3_weights:
+      batch = dict(batch)
+      batch['ref_element'] = jnp.maximum(0, batch['ref_element'] - 1)
+
     batch = feat_batch.Batch.from_data_dict(batch)
 
     embedding_module = evoformer_network.Evoformer(

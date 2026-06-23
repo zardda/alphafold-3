@@ -223,6 +223,237 @@ class Transformer(hk.Module):
       )
       return act, None
 
+    
+    assert self.config.num_blocks % self.config.super_block_size == 0
+    num_super_blocks = self.config.num_blocks // self.config.super_block_size
+
+    if self.global_config.of3_weights and pair_cond is not None:
+      # OF3 mode: per-block pair LayerNorm + projection. pair_cond is shared
+      # across all blocks; each block in the layer_stack gets its own LN/Linear
+      # params stacked along axis 0.
+      def block(act):  # pylint: disable=function-redefined
+        pair_act = hm.LayerNorm(
+            name='pair_input_layer_norm',
+            use_fast_variance=False,
+            create_offset=False,
+        )(pair_cond)
+        block_pair_logits = hm.Linear(
+            self.config.attention.num_head,
+            name='pair_logits_projection',
+        )(pair_act)
+        block_pair_logits = jnp.transpose(block_pair_logits, [2, 0, 1])
+        act += self_attention(
+            act, mask, block_pair_logits,
+            self.config.attention, self.global_config, single_cond,
+            name=self.name,
+        )
+        act += transition_block(
+            act, self.config.num_intermediate_factor,
+            self.global_config, single_cond, name=self.name,
+        )
+        return act
+
+      def super_block(act):  # pylint: disable=function-redefined
+        return hk.experimental.layer_stack(self.config.super_block_size)(block)(act)
+
+      return hk.experimental.layer_stack(num_super_blocks)(super_block)(act)
+
+    # Original AF3 mode: single shared pair LayerNorm precomputed before all blocks.
+    def block(act, pair_logits):
+      act += self_attention(
+          act,
+          mask,
+          pair_logits,
+          self.config.attention,
+          self.global_config,
+          single_cond,
+          name=self.name,
+      )
+      act += transition_block(
+          act,
+          self.config.num_intermediate_factor,
+          self.global_config,
+          single_cond,
+          name=self.name,
+      )
+      return act, None
+
+    # Precompute pair logits for performance
+    if pair_cond is None:
+      pair_act = None
+    else:
+      pair_act = hm.LayerNorm(
+          name='pair_input_layer_norm',
+          use_fast_variance=False,
+          create_offset=False,
+      )(pair_cond)
+
+    def super_block(act):
+      if pair_act is None:
+        pair_logits = None
+      else:
+        pair_logits = hm.Linear(
+            (self.config.super_block_size, self.config.attention.num_head),
+            name='pair_logits_projection',
+        )(pair_act)
+        pair_logits = jnp.transpose(pair_logits, [2, 3, 0, 1])
+      return hk.experimental.layer_stack(
+          self.config.super_block_size, with_per_layer_inputs=True
+      )(block)(act, pair_logits)
+
+    return hk.experimental.layer_stack(
+        num_super_blocks, with_per_layer_inputs=True
+    )(super_block)(act)[0]
+
+
+class CrossAttentionConfig(base_config.BaseConfig):
+  num_head: int = 4
+  key_dim: int = 128
+  value_dim: int = 128
+
+
+def cross_attention(
+    x_q: jnp.ndarray,  # (..., Q, C)
+    x_k: jnp.ndarray,  # (..., K, C)
+    mask_q: jnp.ndarray,  # (..., Q)
+    mask_k: jnp.ndarray,  # (..., K)
+    config: CrossAttentionConfig,
+    global_config: model_config.GlobalConfig,
+    pair_logits: jnp.ndarray | None = None,  # (..., Q, K)
+    single_cond_q: jnp.ndarray | None = None,  # (..., Q, C)
+    single_cond_k: jnp.ndarray | None = None,  # (..., K, C)
+    name: str = '',
+) -> jnp.ndarray:
+  """Multihead self-attention."""
+  assert len(mask_q.shape) == len(x_q.shape) - 1, f'{mask_q.shape}, {x_q.shape}'
+  assert len(mask_k.shape) == len(x_k.shape) - 1, f'{mask_k.shape}, {x_k.shape}'
+  # bias: ... x heads (1) x query x key
+  bias = (
+      1e9
+      * (mask_q - 1.0)[..., None, :, None]
+      * (mask_k - 1.0)[..., None, None, :]
+  )
+
+  x_q = adaptive_layernorm(x_q, single_cond_q, name=f'{name}q')
+  x_k = adaptive_layernorm(x_k, single_cond_k, name=f'{name}k')
+
+  assert config.key_dim % config.num_head == 0
+  assert config.value_dim % config.num_head == 0
+  key_dim = config.key_dim // config.num_head
+  value_dim = config.value_dim // config.num_head
+
+  q = hm.Linear(
+      (config.num_head, key_dim), use_bias=True, name=f'{name}q_projection'
+  )(x_q)
+  k = hm.Linear(
+      (config.num_head, key_dim), use_bias=False, name=f'{name}k_projection'
+  )(x_k)
+
+  # In some situations the gradient norms can blow up without running this
+  # einsum in float32.
+  q = q.astype(jnp.float32)
+  k = k.astype(jnp.float32)
+  bias = bias.astype(jnp.float32)
+  logits = jnp.einsum('...qhc,...khc->...hqk', q * key_dim ** (-0.5), k) + bias
+  if pair_logits is not None:
+    logits += pair_logits
+  weights = jax.nn.softmax(logits, axis=-1)
+  weights = jnp.asarray(weights, dtype=x_q.dtype)
+
+  v = hm.Linear(
+      (config.num_head, value_dim), use_bias=False, name=f'{name}v_projection'
+  )(x_k)
+  weighted_avg = jnp.einsum('...hqk,...khc->...qhc', weights, v)
+  weighted_avg = jnp.reshape(weighted_avg, weighted_avg.shape[:-2] + (-1,))
+
+  gate_logits = hm.Linear(
+      config.num_head * value_dim,
+      bias_init=1.0,
+      initializer='zeros',
+      name=f'{name}gating_query',
+  )(x_q)
+  weighted_avg *= jax.nn.sigmoid(gate_logits)
+
+  output = adaptive_zero_init(
+      weighted_avg, x_q.shape[-1], single_cond_q, global_config, name
+  )
+  return output
+
+
+class CrossAttTransformer(hk.Module):
+  """Transformer that applies cross attention between two sets of subsets."""
+
+  class Config(base_config.BaseConfig):
+    num_intermediate_factor: int
+    num_blocks: int
+    attention: CrossAttentionConfig = base_config.autocreate()
+
+  def __init__(
+      self,
+      config: Config,
+      global_config: model_config.GlobalConfig,
+      name: str = 'transformer',
+  ):
+    super().__init__(name=name)
+    self.config = config
+    self.global_config = global_config
+
+  def __call__(
+      self,
+      queries_act: jnp.ndarray,  # (num_subsets, num_queries, ch)
+      queries_mask: jnp.ndarray,  # (num_subsets, num_queries)
+      queries_to_keys: atom_layout.GatherInfo,  # (num_subsets, num_keys)
+      keys_mask: jnp.ndarray,  # (num_subsets, num_keys)
+      queries_single_cond: jnp.ndarray,  # (num_subsets, num_queries, ch)
+      keys_single_cond: jnp.ndarray,  # (num_subsets, num_keys, ch)
+      pair_cond: jnp.ndarray,  # (num_subsets, num_queries, num_keys, ch)
+  ) -> jnp.ndarray:
+    def block(queries_act, pair_logits):
+      # copy the queries activations to the keys layout
+      keys_act = atom_layout.convert(
+          queries_to_keys, queries_act, layout_axes=(-3, -2)
+      )
+      # cross attention
+      queries_act += cross_attention(
+          x_q=queries_act,
+          x_k=keys_act,
+          mask_q=queries_mask,
+          mask_k=keys_mask,
+          config=self.config.attention,
+          global_config=self.global_config,
+          pair_logits=pair_logits,
+          single_cond_q=queries_single_cond,
+          single_cond_k=keys_single_cond,
+          name=self.name,
+      )
+      queries_act += transition_block(
+          queries_act,
+          self.config.num_intermediate_factor,
+          self.global_config,
+          queries_single_cond,
+          name=self.name,
+      )
+      return queries_act, None
+
+    # Precompute pair logits for performance
+    pair_act = hm.LayerNorm(
+        name='pair_input_layer_norm',
+        use_fast_variance=False,
+        create_offset=False,
+    )(pair_cond)
+    # (num_subsets, num_queries, num_keys, num_blocks, num_heads)
+    pair_logits = hm.Linear(
+        (self.config.num_blocks, self.config.attention.num_head),
+        name='pair_logits_projection',
+    )(pair_act)
+    # (num_block, num_subsets, num_heads, num_queries, num_keys)
+    pair_logits = jnp.transpose(pair_logits, [3, 0, 4, 1, 2])
+
+    return hk.experimental.layer_stack(
+        self.config.num_blocks, with_per_layer_inputs=True
+    )(block)(queries_act, pair_logits)[0]
+
+
     # Precompute pair logits for performance
     if pair_cond is None:
       pair_act = None

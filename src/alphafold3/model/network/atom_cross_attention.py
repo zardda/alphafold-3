@@ -276,6 +276,8 @@ def atom_cross_att_encoder(
   offsets_valid = (
       queries_ref_space_uid[:, :, None] == keys_ref_space_uid[:, None, :]
   )
+  if global_config.of3_weights:
+    offsets_valid = offsets_valid & keys_mask[:, None, :].astype(jnp.bool_)
   offsets = queries_ref_pos[:, :, None, :] - keys_ref_pos[:, None, :, :]
   pair_act += (
       hm.Linear(

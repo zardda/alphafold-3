@@ -177,9 +177,29 @@ class DiffusionHead(hk.Module):
         name='single_cond_initial_projection',
     )(single_cond)
 
-    noise_embedding = noise_level_embeddings.noise_embeddings(
-        sigma_scaled_noise_level=noise_level / SIGMA_DATA
-    )
+    if self.global_config.of3_weights:
+      _dim = len(noise_level_embeddings._WEIGHT)
+      fourier_weight = hk.get_parameter(
+          'fourier_embedding_weight',
+          shape=[_dim],
+          dtype=jnp.float32,
+          init=hk.initializers.Constant(0.0),
+      )
+      fourier_bias = hk.get_parameter(
+          'fourier_embedding_bias',
+          shape=[_dim],
+          dtype=jnp.float32,
+          init=hk.initializers.Constant(0.0),
+      )
+      noise_embedding = noise_level_embeddings.noise_embeddings(
+          sigma_scaled_noise_level=noise_level / SIGMA_DATA,
+          weight=fourier_weight,
+          bias=fourier_bias,
+      )
+    else:
+      noise_embedding = noise_level_embeddings.noise_embeddings(
+          sigma_scaled_noise_level=noise_level / SIGMA_DATA
+      )
     single_cond += hm.Linear(
         self.config.conditioning.seq_channel,
         precision='highest',

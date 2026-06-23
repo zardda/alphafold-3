@@ -383,6 +383,43 @@ _COMPRESS_LARGE_OUTPUT_FILES = flags.DEFINE_bool(
     ' saved, are already stored in a compressed format.',
 )
 
+_USE_MSA_SERVER = flags.DEFINE_bool(
+    'use_msa_server',
+    False,
+    'Use ColabFold/MMseqs2 MSA server to generate MSAs for protein chains.',
+)
+
+_MSA_SERVER_URL = flags.DEFINE_string(
+    'msa_server_url',
+    'https://api.colabfold.com',
+    'ColabFold MSA server URL.',
+)
+
+_MSA_SERVER_USER_AGENT = flags.DEFINE_string(
+    'msa_server_user_agent',
+    'alphafold3/1.0',
+    'User agent for the ColabFold MSA server.',
+)
+
+_OF3_WEIGHTS = flags.DEFINE_bool(
+    'of3_weights',
+    False,
+    'Use OF3-compatible model settings.',
+)
+
+_SAMPLE_CROSSLINK_COMBINATIONS = flags.DEFINE_integer(
+  'sample_crosslink_combinations',
+  0,
+  'Sample combinations of N crosslinks and run inference for each combination.',
+)
+
+_REMOVE_OVERLAPPING_CROSSLINKS = flags.DEFINE_bool(
+  'remove_overlapping_crosslinks',
+  True,
+  'If set, remove any crosslinks that link to residues that already have'
+  ' crosslinks.',
+)
+
 
 def make_model_config(
     *,
@@ -391,12 +428,15 @@ def make_model_config(
     num_recycles: int = 10,
     return_embeddings: bool = False,
     return_distogram: bool = False,
+    of3_weights: bool = False,
 ) -> model.Model.Config:
   """Returns a model config with some defaults overridden."""
   config = model.Model.Config()
   config.global_config.flash_attention_implementation = (
       flash_attention_implementation
   )
+  config.global_config.of3_weights = of3_weights
+  config.global_config.of3_weights = of3_weights
   config.heads.diffusion.eval.num_samples = num_diffusion_samples
   config.num_recycles = num_recycles
   config.return_embeddings = return_embeddings
@@ -794,6 +834,9 @@ def process_fold_input(
   if not fold_input.chains:
     raise ValueError('Fold input has no chains.')
 
+  if _RUN_INFERENCE.value and (fold_input.disulfide_bonds or fold_input.crosslinks):
+    fold_input = fold_input.expand_links()
+
   if (
       not force_output_dir
       and os.path.exists(output_dir)
@@ -817,6 +860,10 @@ def process_fold_input(
     fold_input = pipeline.DataPipeline(data_pipeline_config).process(fold_input)
 
   write_fold_input_json(fold_input, output_dir)
+  if _USE_MSA_SERVER.value:
+    from alphafold3.data import msa_server as _msa_server
+    _msa_server.save_msas(fold_input, output_dir)
+
   if model_runner is None:
     print('Skipping model inference...')
     output = fold_input
@@ -981,6 +1028,7 @@ def main(_):
             num_diffusion_samples=_NUM_DIFFUSION_SAMPLES.value,
             num_recycles=_NUM_RECYCLES.value,
             return_embeddings=_SAVE_EMBEDDINGS.value,
+    of3_weights=_OF3_WEIGHTS.value,
             return_distogram=_SAVE_DISTOGRAM.value,
         ),
         device=devices[_GPU_DEVICE.value],
@@ -997,6 +1045,38 @@ def main(_):
     if _NUM_SEEDS.value is not None:
       print(f'Expanding fold job {fold_input.name} to {_NUM_SEEDS.value} seeds')
       fold_input = fold_input.with_multiple_seeds(_NUM_SEEDS.value)
+
+    if _USE_MSA_SERVER.value:
+      from alphafold3.data import msa_server as _msa_server
+      fold_input = _msa_server.fill_missing_msas(
+          fold_input,
+          host_url=_MSA_SERVER_URL.value,
+          user_agent=_MSA_SERVER_USER_AGENT.value,
+      )
+
+    if _USE_MSA_SERVER.value:
+      from alphafold3.data import msa_server as _msa_server
+      fold_input = _msa_server.fill_missing_msas(
+          fold_input,
+          host_url=_MSA_SERVER_URL.value,
+          user_agent=_MSA_SERVER_USER_AGENT.value,
+      )
+
+    # Crosslink sampling: create separate fold inputs for each combination
+    if _RUN_INFERENCE.value and _SAMPLE_CROSSLINK_COMBINATIONS.value > 0:
+      if fold_input.crosslinks:
+        combinations_fold_inputs = fold_input.sample_crosslink_combinations(
+          _SAMPLE_CROSSLINK_COMBINATIONS.value)
+        fold_inputs = (
+          list(fold_inputs[:idx]) + combinations_fold_inputs + list(fold_inputs[idx+1:])
+        )
+        fold_input = fold_inputs[idx]
+
+    # Crosslink overlap removal
+    if _RUN_INFERENCE.value and _REMOVE_OVERLAPPING_CROSSLINKS.value:
+      if fold_input.crosslinks:
+        fold_input = fold_input.remove_overlapping_crosslinks()
+
     process_fold_input(
         fold_input=fold_input,
         data_pipeline_config=data_pipeline_config,

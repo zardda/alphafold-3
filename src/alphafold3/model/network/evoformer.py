@@ -159,6 +159,11 @@ class Evoformer(hk.Module):
         gather_idxs[:, 0], gather_idxs[:, 1]
     ].set(1.0)
 
+    if self.global_config.of3_weights:
+      contact_matrix = contact_matrix.at[
+          gather_idxs[:, 1], gather_idxs[:, 0]
+      ].set(1.0)
+
     # Because all the padded index's are 0's.
     contact_matrix = contact_matrix.at[0, 0].set(0.0)
 
